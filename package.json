@@ -1,0 +1,50 @@
+{
+  "name": "pdm-reader",
+  "version": "1.2.0",
+  "description": "PowerDesigner PDM 文件阅读工具",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dev": "NODE_ENV=development electron .",
+    "build": "electron-builder --win --x64",
+    "build:dir": "electron-builder --win --x64 --dir"
+  },
+  "build": {
+    "appId": "com.pdm-reader.app",
+    "productName": "PDM Reader",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "**/*",
+      "!**/*.pyc",
+      "!__pycache__/**",
+      "!build_*/**",
+      "!dist*/**",
+      "!release*/**"
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": null
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  },
+  "devDependencies": {
+    "electron": "^33.0.0",
+    "electron-builder": "^24.13.0"
+  },
+  "keywords": [
+    "pdm",
+    "powerdesigner",
+    "database",
+    "reader"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "fast-xml-parser": "^5.9.3"
+  }
+}

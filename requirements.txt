@@ -1,0 +1,1 @@
+# No Python dependencies needed — PDM parsing is done in Node.js

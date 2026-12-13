@@ -1,0 +1,22 @@
+# 统一换行符：仓库内按 LF 存储，检出时 Windows 转 CRLF
+* text=auto eol=lf
+
+# Windows 脚本保留 CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制文件不做换行符转换
+*.exe binary
+*.dll binary
+*.zip binary
+*.png binary
+*.jpg binary
+*.ico binary
+*.icns binary
+
+# 语言统计
+*.js   text
+*.css  text
+*.html text
+*.json text
+*.md   text
