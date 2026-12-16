@@ -43,6 +43,7 @@
 
 - **Node.js** 18 或更高版本
 - **Windows**（打包目标为 Windows x64；开发运行在 macOS/Linux 亦可）
+- 当前版本：**1.3.0**（2026-12-16）
 
 ### 安装与运行
 
@@ -86,6 +87,8 @@ pdm-read/
 ├── pdm_cache.js             # 解析结果缓存
 ├── pdm_cache_core.js        # 缓存核心逻辑
 ├── pdm_cache_worker.js      # 缓存工作线程
+├── scripts/                 # 跨平台启动、语法检查、发布校验脚本
+├── tests/                   # node:test 回归测试（不进入安装包）
 ├── frontend/
 │   ├── index.html           # 三栏界面骨架
 │   ├── css/style.css        # 样式（含深色主题）
@@ -98,21 +101,26 @@ pdm-read/
 ### 架构说明
 
 ```
-┌───────────────────┐   IPC (ipcMain.handle)   ┌──────────────────┐
-│   渲染进程         │ ◄──────────────────────► │   主进程          │
-│   frontend/       │    window.pdmAPI         │   main.js        │
-│   (原生 JS/CSS)   │    (preload.js)          │                  │
-└───────────────────┘                          └────────┬─────────┘
-                                                        │
-                                              require('./pdm_parser')
-                                                        │
-                                               ┌────────▼─────────┐
-                                               │  pdm_parser.js   │
-                                               │ fast-xml-parser  │
-                                               └──────────────────┘
+┌───────────────────┐   IPC (ipcMain.handle)   ┌─────────────────────┐
+│   渲染进程         │ ◄──────────────────────► │   主进程 main.js     │
+│   frontend/       │    window.pdmAPI         │                     │
+│   (原生 JS/CSS)   │    (preload.js)          │  ┌───────────────┐  │
+└───────────────────┘                          │  │ 解析 worker 池 │  │
+                                               │  │ pdm_pool.js   │  │
+                                               │  │ pdm_worker.js │  │
+                                               │  └───────┬───────┘  │
+                                               │          │          │
+                                               │  ┌───────▼───────┐  │
+                                               │  │ pdm_parser.js │  │
+                                               │  └───────────────┘  │
+                                               │  ┌───────────────┐  │
+                                               │  │ 缓存 worker    │  │
+                                               │  │ pdm_cache*.js │  │
+                                               │  └───────────────┘  │
+                                               └─────────────────────┘
 ```
 
-渲染进程开启了 `contextIsolation: true` 与 `nodeIntegration: false`，**只能**通过 `window.pdmAPI` 调用主进程能力，不能直接 `require` Node 模块。
+渲染进程开启了 `contextIsolation: true` 与 `nodeIntegration: false`，**只能**通过 `window.pdmAPI` 调用主进程能力，不能直接 `require` Node 模块。主进程不直接解析文件：worker 池限制并发为 `min(4, CPU-1)`，解析结果以 `sourceStat`（解析时读取的 size/mtime）绑定后交给缓存线程；缓存版本为 v3，缓存 key 为路径 + size + mtime，读写都在常驻线程完成。
 
 ### IPC 通道一览
 
@@ -124,6 +132,7 @@ pdm-read/
 | `export-data` | 渲染 → 主 | 将表数据数组以 JSON 写入指定路径 |
 | `save-pdm-paths` | 渲染 → 主 | 持久化最近打开的文件路径 |
 | `load-pdm-paths` | 渲染 → 主 | 启动时恢复上次的路径列表 |
+| `clear-cache` | 渲染 → 主 | 清空解析结果缓存（调试/设置用） |
 
 ## 开发约定
 
@@ -133,13 +142,15 @@ pdm-read/
 - **PDM 字段查找使用候选键数组**（`NAME_KEYS`、`CODE_KEYS`、`DATATYPE_KEYS` 等），按顺序尝试以兼容不同命名空间格式。新增字段请沿用该模式，不要硬编码单一命名空间。
 - **中文界面文案是有意为之**（面向中文用户）。
 - **主题样式需同时写 `:root` 与 `[data-theme="dark"]` 两套规则**。
-- 项目**没有**配置测试、lint、格式化工具（无 `npm test` / `npm run lint`）。
+- **测试与检查**：`npm test` 运行 `node:test` 回归（解析、缓存核心、缓存 worker 状态机）；`npm run check` 做 JS 语法门禁。尚未配置 lint/格式化工具。
+- **解析结果保真**：解析器关闭了标签/属性自动类型推断，所有字段值按原始文本保留；缓存写回前会核对源文件 stat 未变化。
 
 ## 关于 PDM 解析的几个细节
 
 - PowerDesigner 导出的 `.pdm` 是带命名空间前缀（`o:`、`a:`、`c:`）的 XML，老版本或简化导出则不带前缀；解析器用候选键数组同时兼容两者。
 - 字段类型常以 `varchar(50)` 形式出现，会被拆分为 `type` + `length` + 可选 `precision`。
-- 是否可空按版本区分：新版用 `a:Column.Mandatory`（`1` = 必填），老版用 `a:AllowNull`（`Y`/`N`）。
+- 是否可空按版本区分：新版用 `Column.Mandatory`（兼容 `a:` / `o:` / 无前缀；`1` = 必填），老版用 `AllowNull`（`Y`/`N`）。
+- XML 编码支持 UTF-8、GBK/GB18030、UTF-16LE/BE（含无 BOM 嗅探）；中文文件名/注释不会因编码回退而静默变成空表。
 - 主键/外键通过把 Key 的 `ObjectID`/`@_Id`/`@_Ref` 与 `c:PrimaryKey` 引用的 Key 匹配来判定，**而不是**看元素名称。
 
 ## 许可证

@@ -8,7 +8,7 @@
     // State
     let pdmFiles = [];              // [{ id, fileName, filePath, expanded, tables }]
     let nextFileId = 0;
-    let selectedTableKey = null;    // 'fileId|tableCode' — unique key for selected table
+    let selectedTableKey = null;    // 'fileId|tableIndex' — unique key for selected table
     let searchQuery = '';
 
     // DOM refs
@@ -49,22 +49,26 @@
         let cachedCount = 0;
         const t0 = performance.now();
 
-        for (let i = 0; i < filePaths.length; i++) {
-            const filePath = filePaths[i];
-            try {
-                const result = await window.pdmAPI.parsePDM(filePath);
+        const settled = await Promise.allSettled(filePaths.map(filePath =>
+            window.pdmAPI.parsePDM(filePath).then(result => ({ ok: true, filePath, result }))
+        ));
+        for (const item of settled) {
+            if (item.status === 'fulfilled' && item.value.ok) {
+                const { filePath, result } = item.value;
                 if (result && result.cached) cachedCount++;
                 // 多文件时先批量入栈，最后统一渲染一次，避免每个文件全量重绘
                 addParsedFile(result, filePath, {
                     deferRender: filePaths.length > 1,
-                    deferSave: i < filePaths.length - 1,
+                    deferSave: true,
                 });
                 successCount++;
-            } catch (err) {
+            } else {
                 failCount++;
-                console.error('解析失败:', filePath, err.message);
+                const filePath = item.status === 'fulfilled' && item.value.filePath;
+                console.error('解析失败:', filePath, item.reason && item.reason.message);
             }
         }
+        if (successCount > 0) savePaths();
 
         if (filePaths.length > 1) {
             renderTableTree();
@@ -313,6 +317,7 @@
 
     // 每文件排序结果缓存：1804 张表每次重建都重新排序会白白占用主线程
     const sortedTablesCache = new WeakMap();
+    const tableIndexCache = new WeakMap();
 
     function getSortedTables(file) {
         let sorted = sortedTablesCache.get(file);
@@ -325,8 +330,18 @@
         return sorted;
     }
 
+    function getTableIndex(file, table) {
+        let indexes = tableIndexCache.get(file);
+        if (!indexes) {
+            indexes = new Map();
+            file.tables.forEach((t, i) => indexes.set(t, i));
+            tableIndexCache.set(file, indexes);
+        }
+        return indexes.get(table);
+    }
+
     function tableItemHtml(file, table) {
-        const tableKey = file.id + '|' + (table.code || table.name);
+        const tableKey = file.id + '|' + getTableIndex(file, table);
         const name = table.name || table.code || 'Unknown';
         const code = table.code || '';
         const active = selectedTableKey === tableKey ? ' active' : '';
@@ -401,7 +416,7 @@
             return;
         }
         const byKey = new Map();
-        for (const t of file.tables) byKey.set(file.id + '|' + (t.code || t.name), t);
+        file.tables.forEach((t, index) => byKey.set(file.id + '|' + index, t));
         tablesEl.querySelectorAll('.table-item').forEach(el => {
             const t = byKey.get(el.dataset.tableKey);
             el.style.display = (!t || tableMatchesSearch(t, searchQuery)) ? '' : 'none';
@@ -482,7 +497,10 @@
     }
 
     function processFilterSlice() {
-        if (!filterState || filterState.token !== filterToken) return; // 已被新搜索取代
+        if (!filterState || filterState.token !== filterToken || !searchQuery) {
+            if (!searchQuery) filterState = null;
+            return; // 已被新搜索/清空取代
+        }
         const st = filterState;
         const deadline = performance.now() + 12;
 
@@ -532,6 +550,10 @@
      * 配合懒渲染：折叠同时释放表项节点，DOM 回到最小状态。
      */
     function clearSearchFilter() {
+        // 作废已经排队的异步切片，避免清空后旧切片又按空查询匹配全部表、
+        // 把所有文件组重新展开并渲染。
+        filterToken++;
+        filterState = null;
         const groups = dom.tableTree.querySelectorAll('.file-group');
         for (const group of groups) {
             const header = group.querySelector('.file-header');
@@ -609,14 +631,6 @@
             el.classList.toggle('active', el.dataset.tableKey === key);
         });
 
-        // Update file info to show which PDM the selected table belongs to
-        const parts = key.split('|');
-        const fileId = parseInt(parts[0], 10);
-        const file = pdmFiles.find(f => f.id === fileId);
-        if (file) {
-            updateFileInfo(file.fileName);
-        }
-
         renderTableDetail();
         renderKeysIndexes();
         window.PDM_PHASE && window.PDM_PHASE.leave();
@@ -628,10 +642,18 @@
         if (!key) return null;
         const parts = key.split('|');
         const fileId = parseInt(parts[0], 10);
-        const tableCode = parts.slice(1).join('|');
+        const tableIndex = parseInt(parts[1], 10);
         const file = pdmFiles.find(f => f.id === fileId);
         if (!file) return null;
-        return file.tables.find(t => (t.code || t.name) === tableCode) || null;
+        if (!Number.isInteger(tableIndex) || tableIndex < 0 || tableIndex >= file.tables.length) return null;
+        return file.tables[tableIndex] || null;
+    }
+
+    function updateFileInfoForSelection(key) {
+        if (!key) return;
+        const fileId = parseInt(key.split('|')[0], 10);
+        const file = pdmFiles.find(f => f.id === fileId);
+        if (file) updateFileInfo(file.fileName);
     }
 
     // ============================================
@@ -642,14 +664,10 @@
         const t0 = performance.now();
         window.PDM_PHASE && window.PDM_PHASE.enter('renderTableDetail');
         const table = findTableByKey(selectedTableKey);
+        updateFileInfoForSelection(selectedTableKey);
 
         if (!table) {
-            dom.tableDetail.innerHTML = `
-                <div class="empty-state">
-                    <div class="empty-icon">▤</div>
-                    <div class="empty-text">选择左侧的表查看详情</div>
-                </div>`;
-            dom.columnCount.textContent = '0 列';
+            renderEmptyDetail();
             window.PDM_PHASE && window.PDM_PHASE.leave();
             return;
         }
@@ -747,13 +765,10 @@
         const t0 = performance.now();
         window.PDM_PHASE && window.PDM_PHASE.enter('renderKeysIndexes');
         const table = findTableByKey(selectedTableKey);
+        updateFileInfoForSelection(selectedTableKey);
 
         if (!table) {
-            dom.keysIndexes.innerHTML = `
-                <div class="empty-state">
-                    <div class="empty-icon">⌘</div>
-                    <div class="empty-text">选择表后显示键与索引</div>
-                </div>`;
+            renderEmptyKeysIndexes();
             window.PDM_PHASE && window.PDM_PHASE.leave();
             return;
         }
@@ -864,6 +879,23 @@
         if (dt > 300) console.warn('[PDM] renderKeysIndexes 慢: ' + Math.round(dt) + 'ms');
     }
 
+    function renderEmptyDetail() {
+        dom.tableDetail.innerHTML = `
+            <div class="empty-state">
+                <div class="empty-icon">▤</div>
+                <div class="empty-text">选择左侧的表查看详情</div>
+            </div>`;
+        dom.columnCount.textContent = '0 列';
+    }
+
+    function renderEmptyKeysIndexes() {
+        dom.keysIndexes.innerHTML = `
+            <div class="empty-state">
+                <div class="empty-icon">⌘</div>
+                <div class="empty-text">选择表后显示键与索引</div>
+            </div>`;
+    }
+
     // ============================================
     // Status Bar
     // ============================================
@@ -897,7 +929,7 @@
 
     function escapeHtml(str) {
         if (!str) return '';
-        return str
+        return String(str)
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')
             .replace(/>/g, '&gt;')
@@ -913,7 +945,8 @@
         el.className = 'notification';
         el.textContent = msg;
         document.body.appendChild(el);
-        setTimeout(() => el.remove(), 3000);
+        if (showNotification._timer) clearTimeout(showNotification._timer);
+        showNotification._timer = setTimeout(() => el.remove(), 3000);
     }
 
     // ============================================
@@ -928,7 +961,7 @@
         resizer.addEventListener('mousedown', (e) => {
             startX = e.clientX;
             const rect = target.getBoundingClientRect();
-            startSize = isLeft ? rect.width : rect.width;
+            startSize = rect.width;
 
             document.body.classList.add('resizing');
             resizer.classList.add('resizing');

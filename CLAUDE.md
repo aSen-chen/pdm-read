@@ -24,17 +24,21 @@ npm run build
 # 只构建解压目录（更快，不打安装包），输出到 ./dist/win-unpacked
 npm run build:dir
 
+# 运行回归测试与 JS 语法检查
+npm test
+npm run check
+
 # Windows 一键脚本：安装 + 打包（执行 build.bat）
 build.bat
 ```
 
-项目**没有**配置测试、lint、格式化工具。没有 `npm test` 也没有 `npm run lint`。
+项目已配置 `npm test`（Node 内置 `node:test`，覆盖解析器、缓存核心、缓存 worker 状态机）和 `npm run check`（JS 语法门禁）；仍没有配置 lint/格式化工具。
 
 > 注意：`requirements.txt` 是历史遗留空文件——解析逻辑全部在 Node.js 里完成，不要引入 Python 工具链。
 
 ## 架构总览
 
-三进程 Electron 应用，解析器是一个独立的纯模块：
+Electron 应用（渲染进程、主进程 + 解析/缓存 worker 线程），解析器是一个独立的纯模块：
 
 ```
 +-------------------+     IPC (ipcMain.handle)     +---------------------+
@@ -43,20 +47,20 @@ build.bat
 |  (原生 JS/CSS)    |                              |                     |
 +-------------------+                              +----------+----------+
                                                           |
-                                                require('./pdm_parser')
+                                                pdm_pool.js（限流并发）
                                                           |
-                                                  +-------v--------+
-                                                  | pdm_parser.js   |
-                                                  | (fast-xml-      |
-                                                  |  parser + 遍历) |
-                                                  +------------------+
+                                                  pdm_worker.js ──> pdm_parser.js
+                                                          |
+                                                pdm_cache.js ──> pdm_cache_worker.js ──> pdm_cache_core.js
 ```
 
 ### 各进程职责
 
 - **`main.js`** —— Electron 应用生命周期、`BrowserWindow` 创建、所有 `ipcMain.handle` 处理器（文件对话框、调度解析、JSON 导出、会话持久化到 `app.getPath('userData')/pdm-paths.json`）。
 - **`preload.js`** —— 通过 `contextBridge` 向渲染进程暴露极简的 `window.pdmAPI`。渲染进程开启了 `contextIsolation: true` 和 `nodeIntegration: false`，**只能**调用 `pdmAPI` 里暴露的方法。
-- **`pdm_parser.js`** —— 纯同步模块：读文件、用 `fast-xml-parser` 解析 XML、递归遍历提取表/字段/键/索引，返回普通 JS 数组。不依赖 Electron，无异步。
+- **`pdm_parser.js`** —— 纯同步模块：读文件、用 `fast-xml-parser` 解析 XML、递归遍历提取表/字段/键/索引。`parsePDM` 返回表数组；`parsePDMWithMeta` 额外返回 `sourceStat`（本次读取的 size/mtime），供缓存绑定。不依赖 Electron，无异步。
+- **`pdm_pool.js` / `pdm_worker.js`** —— 解析 worker 池，单文件超时 120s，并发上限 `min(4, CPU-1)`；结果包含 `sourceStat`。
+- **`pdm_cache.js` / `pdm_cache_core.js` / `pdm_cache_worker.js`** —— 常驻缓存线程：读优先于写、按代际管理 worker，超时/错误会 terminate 旧线程并重建；缓存版本 `CACHE_VERSION=3`，key = 路径（Windows 大小写归一化）+ size + mtime；写入使用临时文件 + rename，并校验源文件 stat 未变化。
 - **`frontend/index.html` + `frontend/js/app.js` + `frontend/css/style.css`** —— 原生 JS（无框架、无打包器）。`app.js` 用 IIFE 持有模块状态（`pdmFiles`、`selectedTableKey`、`searchQuery`）。渲染三栏：左侧表树（按来源文件分组）、中间字段表、右侧键与索引。
 
 ### IPC 通信契约（渲染进程 ↔ 主进程）
@@ -68,13 +72,14 @@ build.bat
 | `show-export-dialog` | 渲染 → 主 | 弹出保存对话框，返回路径 |
 | `export-data` | 渲染 → 主 | 将表数据数组以 JSON 写入指定路径 |
 | `save-pdm-paths` | 渲染 → 主 | 持久化最近的文件路径（每次解析后自动调用） |
-| `load-pdm-paths` | 渲染 → 主 | 启动时恢复路径，渲染进程再逐个重新解析 |
+| `load-pdm-paths` | 渲染 → 主 | 启动时恢复路径，渲染进程再并行重新解析 |
+| `clear-cache` | 渲染 → 主 | 清空解析结果缓存 |
 
 ### PDM XML 解析时遇到的特殊情况
 
 PowerDesigner 导出的 `.pdm` 是带命名空间前缀（`o:`、`a:`、`c:`）的 XML，老版本或简化导出则不带前缀。所有字段查找都使用**候选键数组**（`NAME_KEYS`、`CODE_KEYS`、`DATATYPE_KEYS` 等）按顺序尝试，同一个解析器能同时处理两种格式。
 
-字段类型常以 `"varchar(50)"` 形式出现；解析器会拆分成 `type` + `length` + 可选 `precision`。是否可空根据 PowerDesigner 版本分两种：新版用 `a:Column.Mandatory`（`1` = 必填），老版用 `a:AllowNull`（`Y`/`N`）。主键 / 外键的判断是通过把 Key 的 `ObjectID`/`@_Id`/`@_Ref` 与 `c:PrimaryKey` 引用的 Key 匹配来确定的，而不是看元素名称。
+字段类型常以 `"varchar(50)"` 形式出现；解析器会拆分成 `type` + `length` + 可选 `precision`。是否可空根据 PowerDesigner 版本分两种：新版用 `Column.Mandatory`（兼容 `a:`/`o:`/无前缀，`1` = 必填），老版用 `AllowNull`（`Y`/`N`）。主键 / 外键的判断是通过把 Key 的 `ObjectID`/`@_Id`/`@_Ref` 与 `c:PrimaryKey` 引用的 Key 匹配来确定的，而不是看元素名称。XML 解析关闭了自动类型推断以保真文本，编码支持 UTF-16LE/BE（含无 BOM 嗅探）与 GB18030。
 
 新增字段时，请遵循同样的 `*_KEYS` 候选数组模式，不要硬编码单一命名空间。
 
@@ -89,7 +94,7 @@ PowerDesigner 导出的 `.pdm` 是带命名空间前缀（`o:`、`a:`、`c:`）�
 
 ## 构建产物
 
-- `dist/PDM Reader Setup 1.0.0.exe` —— NSIS 安装包（用户可选择安装目录，见 `package.json#build.nsis`）。
-- `dist/win-unpacked/PDM Reader.exe` —— 独立可执行文件，无需安装（用于快速测试，同时镜像到 `release_v11/win-unpacked/`）。
+- `dist/PDM Reader Setup 1.3.0.exe` —— NSIS 安装包（用户可选择安装目录，见 `package.json#build.nsis`）。
+- `dist/win-unpacked/PDM Reader.exe` —— 独立可执行文件，无需安装（用于快速测试）。
 
 应用 ID：`com.pdm-reader.app`。产品名：`PDM Reader`。

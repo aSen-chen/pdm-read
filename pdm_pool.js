@@ -61,7 +61,12 @@ function runWorkerOnce(filePath) {
             settled = true;
             clearTimeout(timer);
             if (msg.ok) {
-                resolve({ tables: msg.tables, count: msg.count, durationMs: msg.durationMs });
+                resolve({
+                    tables: msg.tables,
+                    count: msg.count,
+                    durationMs: msg.durationMs,
+                    sourceStat: msg.sourceStat,
+                });
             } else {
                 reject(new Error(msg.error || '未知解析错误'));
             }

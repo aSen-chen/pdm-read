@@ -9,7 +9,7 @@
 'use strict';
 
 const { workerData, parentPort } = require('worker_threads');
-const { parsePDM } = require('./pdm_parser');
+const { parsePDMWithMeta } = require('./pdm_parser');
 
 const job = workerData || {};
 const t0 = Date.now();
@@ -19,8 +19,8 @@ function done(msg) {
 }
 
 try {
-    const tables = parsePDM(job.filePath);
-    done({ ok: true, tables, count: tables.length });
+    const { tables, sourceStat } = parsePDMWithMeta(job.filePath);
+    done({ ok: true, tables, count: tables.length, sourceStat });
 } catch (err) {
     const msg = err && err.code === 'ENOENT'
         ? '文件不存在或路径不可访问: ' + job.filePath

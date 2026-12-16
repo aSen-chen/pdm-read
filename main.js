@@ -1,7 +1,7 @@
 const { app, BrowserWindow, ipcMain, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const { parsePDM } = require('./pdm_parser');
+const { parsePDMWithMeta } = require('./pdm_parser');
 const { parseInWorker } = require('./pdm_pool');
 const { loadCachedTables, saveCachedTables, clearCache } = require('./pdm_cache');
 
@@ -24,6 +24,11 @@ function createWindow() {
     });
 
     mainWindow.loadFile(path.join(__dirname, 'frontend', 'index.html'));
+    // 只展示本地页面：拒绝新窗口，并阻止导航到外部 URL。
+    mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    mainWindow.webContents.on('will-navigate', (event, url) => {
+        if (!url.startsWith('file://')) event.preventDefault();
+    });
 
     if (process.env.NODE_ENV === 'development') {
         mainWindow.webContents.openDevTools();
@@ -163,17 +168,17 @@ ipcMain.handle('parse-pdm', async (_event, filePath, opts) => {
 
     // 2) 未命中 → worker 线程解析（主进程不阻塞，多文件可并行）
     try {
-        const { tables, durationMs } = await parseInWorker(filePath);
+        const { tables, durationMs, sourceStat } = await parseInWorker(filePath);
         // 3) 异步写缓存；失败静默，绝不影响主流程
-        saveCachedTables(filePath, tables);
+        saveCachedTables(filePath, tables, sourceStat);
         console.log('[PDM] parsed in worker:', filePath, tables.length, 'tables in', durationMs, 'ms');
         return { tables, count: tables.length, cached: false, durationMs: Date.now() - t0 };
     } catch (err) {
         console.error('[PDM] Worker parse failed:', err.message);
         // 兜底：worker 异常时退回主进程同步解析，保证功能可用（性能退化为旧版水平）
         try {
-            const tables = parsePDM(filePath);
-            saveCachedTables(filePath, tables);
+            const { tables, sourceStat } = parsePDMWithMeta(filePath);
+            saveCachedTables(filePath, tables, sourceStat);
             return { tables, count: tables.length, cached: false, durationMs: Date.now() - t0, fallback: true };
         } catch (err2) {
             throw new Error(`解析失败: ${err2.message}`);
@@ -206,7 +211,8 @@ ipcMain.handle('clear-cache', async () => clearCache());
 
 ipcMain.handle('export-data', async (_event, tables, exportPath) => {
     try {
-        const fs = require('fs');
+        if (!Array.isArray(tables)) throw new Error('导出数据必须是表数组');
+        if (typeof exportPath !== 'string' || !exportPath) throw new Error('导出路径无效');
         const jsonContent = JSON.stringify(tables, null, 2);
         fs.writeFileSync(exportPath, jsonContent, 'utf-8');
         return { success: true, filePath: exportPath };

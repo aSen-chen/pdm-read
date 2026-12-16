@@ -13,10 +13,10 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [1/2] Installing npm dependencies...
-call npm install
+echo [1/2] Installing npm dependencies (lockfile-pinned)...
+call npm ci
 if errorlevel 1 (
-    echo [ERROR] npm install failed.
+    echo [ERROR] npm ci failed.
     pause
     exit /b 1
 )

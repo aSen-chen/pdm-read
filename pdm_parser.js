@@ -8,6 +8,10 @@ const xmlParser = new XMLParser({
     ignoreAttributes: false,
     attributeNamePrefix: '@_',
     trimValues: true,
+    // PDM 里的名称、默认值、注释都是文本；保留 "00042"、"1e3" 这类字面量，
+    // 避免 fast-xml-parser 自动把标签值转成 number/boolean。
+    parseTagValue: false,
+    parseAttributeValue: false,
 });
 // 注：不配置 alwaysCreateArray —— fast-xml-parser 没有这个选项，配置会被静默忽略；
 // 单元素/数组的形态差异由下方 findContainer/findItems/toArray 统一兜底。
@@ -18,7 +22,8 @@ const COMMENT_KEYS = ['o:Comment', 'a:Comment', 'Comment'];
 const DATATYPE_KEYS = ['o:DataType', 'a:DataType', 'DataType'];
 const LENGTH_KEYS = ['o:Length', 'a:Length', 'Length'];
 const PRECISION_KEYS = ['o:Precision', 'a:Precision', 'Precision'];
-const ALLOWNULL_KEYS = ['o:AllowNull', 'a:AllowNull', 'AllowNull', 'o:Column.Mandatory', 'a:Column.Mandatory', 'Column.Mandatory'];
+const ALLOWNULL_KEYS = ['o:AllowNull', 'a:AllowNull', 'AllowNull'];
+const MANDATORY_KEYS = ['o:Column.Mandatory', 'a:Column.Mandatory', 'Column.Mandatory'];
 const DEFAULT_KEYS = ['o:Default', 'a:Default', 'Default'];
 const UNIQUE_KEYS = ['o:Unique', 'a:Unique', 'Unique'];
 const TYPE_KEYS = ['o:Type', 'a:Type', 'Type'];
@@ -36,7 +41,16 @@ const TABLE_ITEM_KEYS = ['o:Table', 'Table'];
 const REFERENCE_ITEM_KEYS = ['o:Reference', 'Reference'];
 
 function parsePDM(filePath) {
-    const content = readXmlText(filePath);
+    return parsePDMWithMeta(filePath).tables;
+}
+
+/**
+ * 解析并返回本次读取对应的 sourceStat。
+ * 缓存层必须用这个 stat 生成 key，不能在解析完成后再 stat（解析期间文件可能已变）。
+ */
+function parsePDMWithMeta(filePath) {
+    const { buf, stat } = readSource(filePath);
+    const content = decodeXmlText(buf);
     const data = xmlParser.parse(content);
 
     // 单次深度扫描同时收集表与引用；引用的列级信息要等全部表就位后才能反查
@@ -65,23 +79,65 @@ function parsePDM(filePath) {
         }));
     }
 
-    return tables;
+    return {
+        tables,
+        sourceStat: { size: stat.size, mtimeMs: stat.mtimeMs },
+    };
 }
 
 /**
- * 按 XML 声明解码文件内容。PowerDesigner 旧版本在中文 Windows 上可能把 PDM
- * 存成 GBK/GB2312，直接按 UTF-8 读中文注释会乱码。优先看 BOM，其次看
- * <?xml encoding="..."?> 声明；中文编码统一按 gb18030 解码（其超集）。
+ * 读取源文件，并确保返回的 stat 对应本次读到的字节。
+ * 若读取期间 size/mtime 变化（例如外部工具正在保存），重试几次。
  */
-function readXmlText(filePath) {
+function readSource(filePath) {
     const fs = require('fs');
-    const buf = fs.readFileSync(filePath);
+    let lastError = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+        let fd;
+        try {
+            fd = fs.openSync(filePath, 'r');
+            const before = fs.fstatSync(fd);
+            const buf = fs.readFileSync(fd);
+            const after = fs.fstatSync(fd);
+            if (before.size === after.size && before.mtimeMs === after.mtimeMs) {
+                return { buf, stat: { size: after.size, mtimeMs: after.mtimeMs } };
+            }
+            lastError = new Error('文件在读取期间发生变化，请重试');
+        } finally {
+            if (fd !== undefined) {
+                try { fs.closeSync(fd); } catch (_e) { /* ignore */ }
+            }
+        }
+    }
+    throw lastError || new Error('无法稳定读取文件');
+}
 
+/**
+ * 按 BOM / XML 声明解码文件内容。PowerDesigner 旧版本在中文 Windows 上可能把 PDM
+ * 存成 GBK/GB2312，直接按 UTF-8 读中文注释会乱码。优先看 BOM，其次看
+ * UTF-16 字节序特征与 <?xml encoding="..."?> 声明；中文编码统一按 gb18030 解码（其超集）。
+ */
+function decodeXmlText(buf) {
     if (buf.length >= 2 && buf[0] === 0xFF && buf[1] === 0xFE) {
         return new TextDecoder('utf-16le').decode(buf.subarray(2));
     }
+    if (buf.length >= 2 && buf[0] === 0xFE && buf[1] === 0xFF) {
+        return new TextDecoder('utf-16be').decode(buf.subarray(2));
+    }
     if (buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF) {
         return buf.subarray(3).toString('utf-8');
+    }
+
+    // 无 BOM 的 UTF-16：XML 开头的 '<' 在 LE 中是 3C 00，在 BE 中是 00 3C。
+    // 允许根元素前有少量空白，因此按 2 字节步进查找首个 '<'。
+    const sniffLimit = Math.min(buf.length, 256);
+    for (let i = 0; i + 1 < sniffLimit; i += 2) {
+        if (buf[i] === 0x3C && buf[i + 1] === 0x00) {
+            return new TextDecoder('utf-16le').decode(buf);
+        }
+        if (buf[i] === 0x00 && buf[i + 1] === 0x3C) {
+            return new TextDecoder('utf-16be').decode(buf);
+        }
     }
 
     const head = buf.subarray(0, Math.min(buf.length, 256)).toString('latin1');
@@ -379,11 +435,12 @@ function parseColumn(el) {
         if (!isNaN(n)) col.precision = n;
     }
 
-    // Nullable: PowerDesigner 16.5 uses a:Column.Mandatory (1=mandatory, 0=optional)
-    // Other formats use a:AllowNull (Y/N)
-    const mandatory = el['a:Column.Mandatory'] !== undefined ? el['a:Column.Mandatory'] : null;
-    if (mandatory !== null) {
-        col.allowNull = String(mandatory) === '0';
+    // Nullable: 新版使用 Column.Mandatory（1/Y 为必填，0/N 为可选），
+    // 老版使用 AllowNull（N/NO/FALSE/0 为不可空）。两者都走候选键以兼容无前缀导出。
+    const mandatory = findString(el, MANDATORY_KEYS);
+    if (mandatory !== '') {
+        const m = mandatory.toUpperCase();
+        col.allowNull = !(m === '1' || m === 'Y' || m === 'YES' || m === 'TRUE');
     } else {
         const nullStr = (findString(el, ALLOWNULL_KEYS) || '').toUpperCase();
         col.allowNull = nullStr !== 'N' && nullStr !== 'NO' && nullStr !== 'FALSE' && nullStr !== '0';
@@ -481,4 +538,4 @@ function parseIndex(el, colById) {
     return idx;
 }
 
-module.exports = { parsePDM };
+module.exports = { parsePDM, parsePDMWithMeta };

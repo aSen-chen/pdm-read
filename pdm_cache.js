@@ -19,12 +19,15 @@ const { Worker } = require('worker_threads');
 const { app } = require('electron');
 
 const WORKER_PATH = path.join(__dirname, 'pdm_cache_worker.js');
-const TASK_TIMEOUT_MS = 30000;
+// 测试可用环境变量缩短超时；生产默认 30s。
+const TASK_TIMEOUT_MS = Number(process.env.PDM_CACHE_TIMEOUT_MS) || 30000;
 
 let cacheDirPromise = null;
 let worker = null;
+let workerGeneration = 0;
 let jobSeq = 0;
 const pending = new Map(); // jobId → { resolve, timer }
+const writeChains = new Map(); // filePath → 串行写入 Promise（避免同文件旧结果后写覆盖新结果）
 
 function getCacheDir() {
     if (!cacheDirPromise) {
@@ -47,13 +50,24 @@ function failAllPending() {
         p.resolve(null);
     }
     pending.clear();
-    worker = null; // 下一个任务重建线程
+}
+
+function retireWorker(gen) {
+    if (!worker || worker._pdmGeneration !== gen) return;
+    const old = worker;
+    worker = null;
+    failAllPending();
+    old.terminate().catch(() => { });
 }
 
 function ensureWorker() {
     if (worker) return worker;
-    worker = new Worker(WORKER_PATH);
-    worker.on('message', (msg) => {
+    const gen = ++workerGeneration;
+    const w = new Worker(WORKER_PATH);
+    w._pdmGeneration = gen;
+    worker = w;
+    w.on('message', (msg) => {
+        if (worker !== w) return;
         if (!msg || !msg.jobId) return;
         const p = pending.get(msg.jobId);
         if (!p) return;
@@ -61,30 +75,41 @@ function ensureWorker() {
         clearTimeout(p.timer);
         p.resolve(msg);
     });
-    worker.on('error', failAllPending);
-    worker.on('exit', (code) => {
-        if (code !== 0 || pending.size > 0) failAllPending();
-        else worker = null; // 正常退出（异常路径，正常情况下常驻）
+    w.on('error', () => {
+        if (worker !== w) return;
+        retireWorker(gen);
     });
-    return worker;
+    w.on('exit', (code) => {
+        if (worker !== w) return;
+        // 正常退出（异常路径，正常情况下常驻）；异常退出则让下一代重建。
+        if (code !== 0 || pending.size > 0) retireWorker(gen);
+        else worker = null;
+    });
+    return w;
 }
 
 /** 投递任务给缓存线程；失败/超时统一 resolve(null)（读=未命中，写=放弃） */
 function callWorker(task) {
     return new Promise((resolve) => {
         let jobId = 0;
+        let gen = 0;
         const timer = setTimeout(() => {
             pending.delete(jobId);
+            // 超时必须回收挂起的线程，否则后续任务会一直排在坏线程后面，
+            // 每个都等到 30s 超时；重建后新一代线程可继续服务。
+            retireWorker(gen);
             resolve(null);
         }, TASK_TIMEOUT_MS);
         try {
             const w = ensureWorker();
+            gen = w._pdmGeneration;
             jobId = ++jobSeq;
             task.jobId = jobId;
             pending.set(jobId, { resolve, timer });
             w.postMessage(task);
         } catch (_e) {
             clearTimeout(timer);
+            if (jobId) pending.delete(jobId);
             resolve(null);
         }
     });
@@ -94,13 +119,16 @@ function callWorker(task) {
  * 读取缓存。命中返回 { tables, cached: true }，未命中返回 null。
  * IO 与 JSON.parse 都在缓存线程完成，主进程只等结果。
  */
-async function loadCachedTables(filePath) {
+async function loadCachedTables(filePath, expectedStat) {
     try {
-        const stat = await fs.promises.stat(filePath);
+        const stat = expectedStat || await fs.promises.stat(filePath);
         const dir = await getCacheDir();
         const msg = await callWorker({ type: 'read', dir, filePath, size: stat.size, mtimeMs: stat.mtimeMs });
         if (msg && msg.ok && Array.isArray(msg.tables)) {
-            return { tables: msg.tables, cached: true };
+            // worker 读完后再核对一次源文件，防止读取窗口内被替换。
+            const current = await fs.promises.stat(filePath);
+            if (current.size !== stat.size || current.mtimeMs !== stat.mtimeMs) return null;
+            return { tables: msg.tables, cached: true, sourceStat: { size: stat.size, mtimeMs: stat.mtimeMs } };
         }
         return null;
     } catch (_e) {
@@ -112,16 +140,24 @@ async function loadCachedTables(filePath) {
  * 写入缓存：序列化+写盘都在缓存线程（fire-and-forget，失败静默——
  * 缓存永远不能影响主流程）。
  */
-function saveCachedTables(filePath, tables) {
-    (async () => {
+function saveCachedTables(filePath, tables, sourceStat) {
+    const previous = writeChains.get(filePath) || Promise.resolve();
+    const next = previous.catch(() => { }).then(async () => {
         try {
-            const stat = await fs.promises.stat(filePath);
+            const stat = sourceStat || await fs.promises.stat(filePath);
+            // 写缓存前确认源文件仍是解析时那一版；否则旧结构不能挂到新 mtime 的 key。
+            const current = await fs.promises.stat(filePath);
+            if (current.size !== stat.size || current.mtimeMs !== stat.mtimeMs) return;
             const dir = await getCacheDir();
             await callWorker({ type: 'write', dir, filePath, size: stat.size, mtimeMs: stat.mtimeMs, tables });
         } catch (_e) {
             // 静默失败：缓存写入失败不影响功能，下次启动重新解析即可
         }
-    })();
+    });
+    writeChains.set(filePath, next);
+    next.finally(() => {
+        if (writeChains.get(filePath) === next) writeChains.delete(filePath);
+    });
 }
 
 /** 清空全部缓存（设置/调试用） */
