@@ -1,6 +1,6 @@
 {
   "name": "pdm-reader",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "PowerDesigner PDM 文件阅读工具",
   "main": "main.js",
   "scripts": {

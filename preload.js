@@ -25,4 +25,7 @@ contextBridge.exposeInMainWorld('pdmAPI', {
     loadPDMPaths: () => ipcRenderer.invoke('load-pdm-paths'),
 
     clearCache: () => ipcRenderer.invoke('clear-cache'),
+
+    // 仅用于打开本项目 GitHub 首页（主进程侧有 URL 白名单）
+    openExternal: (url) => ipcRenderer.invoke('open-external', url),
 });

@@ -11,6 +11,9 @@
     let selectedTableKey = null;    // 'fileId|tableIndex' — unique key for selected table
     let searchQuery = '';
 
+    // 本项目 GitHub 首页（与 index.html 中链接、main.js 白名单保持一致）
+    const GITHUB_URL = 'https://github.com/aSen-chen/pdm-read';
+
     // DOM refs
     const dom = {
         searchInput: document.getElementById('searchInput'),
@@ -18,6 +21,14 @@
         btnSearch: document.getElementById('btnSearch'),
         btnOpen: document.getElementById('btnOpen'),
         btnExport: document.getElementById('btnExport'),
+        btnGithub: document.getElementById('btnGithub'),
+        btnTableFind: document.getElementById('btnTableFind'),
+        tableFindBar: document.getElementById('tableFindBar'),
+        tableFindInput: document.getElementById('tableFindInput'),
+        tableFindCount: document.getElementById('tableFindCount'),
+        tableFindPrev: document.getElementById('tableFindPrev'),
+        tableFindNext: document.getElementById('tableFindNext'),
+        tableFindClose: document.getElementById('tableFindClose'),
         fileInfo: document.getElementById('fileInfo'),
         tableTree: document.getElementById('tableTree'),
         tableCount: document.getElementById('tableCount'),
@@ -190,6 +201,144 @@
         clearSearchBox();
         dom.searchInput.focus();
     });
+
+    // ============================================
+    // GitHub 项目首页
+    // 主进程拒绝新窗口与外部导航，所以点击后走 IPC 交给系统浏览器打开
+    // ============================================
+
+    dom.btnGithub.addEventListener('click', async (e) => {
+        e.preventDefault();
+        if (!window.pdmAPI || !window.pdmAPI.openExternal) return;
+        try {
+            const result = await window.pdmAPI.openExternal(GITHUB_URL);
+            if (!result || !result.success) {
+                showNotification('无法打开 GitHub：' + ((result && result.error) || '未知错误'));
+            }
+        } catch (err) {
+            showNotification('无法打开 GitHub：' + ((err && err.message) || '未知错误'));
+        }
+    });
+
+    // ============================================
+    // 表内查找（Ctrl + F）
+    // 只作用于当前打开的表：按字段名/代码/类型/长度/精度/默认值/注释/PK/FK 匹配，
+    // 不命中的字段行隐藏，命中处高亮；Enter / Shift+Enter 在命中行间循环跳转。
+    // ============================================
+
+    const TableFind = window.PDMTableFind;
+
+    let tableFindOpen = false;
+    let tableFindQuery = '';        // 小写归一化后的查询词
+    let tableFindRowIndex = 0;      // 当前命中行在全部命中行中的下标
+    let tableFindLastFocus = null;  // 打开查找前的焦点，关闭时归还
+    let tableFindComposing = false; // 中文输入法组合态：组词过程中不刷新
+
+    function refreshTableFindUi(matchedRows) {
+        if (!dom.tableFindCount) return;
+        if (!tableFindQuery) {
+            dom.tableFindCount.textContent = '';
+            dom.tableFindCount.classList.remove('no-match');
+            return;
+        }
+        const total = matchedRows != null
+            ? matchedRows
+            : dom.tableDetail.querySelectorAll('tbody tr:not(.find-hidden)').length;
+        if (total === 0) {
+            dom.tableFindCount.textContent = '无匹配';
+            dom.tableFindCount.classList.add('no-match');
+        } else {
+            dom.tableFindCount.textContent = (tableFindRowIndex + 1) + ' / ' + total;
+            dom.tableFindCount.classList.remove('no-match');
+        }
+    }
+
+    function resetTableFindState() {
+        tableFindOpen = false;
+        tableFindQuery = '';
+        tableFindRowIndex = 0;
+        tableFindComposing = false;
+        dom.tableFindBar.hidden = true;
+        dom.tableFindInput.value = '';
+        dom.tableFindCount.textContent = '';
+        dom.tableFindCount.classList.remove('no-match');
+    }
+
+    function openTableFind() {
+        if (!findTableByKey(selectedTableKey)) {
+            showNotification('请先选择一张表，再使用 Ctrl+F 查找字段');
+            return;
+        }
+        if (!tableFindOpen) tableFindLastFocus = document.activeElement;
+        tableFindOpen = true;
+        dom.tableFindBar.hidden = false;
+        dom.tableFindInput.focus();
+        dom.tableFindInput.select();
+    }
+
+    function closeTableFind() {
+        if (!tableFindOpen && !tableFindQuery) return;
+        resetTableFindState();
+        if (findTableByKey(selectedTableKey)) renderTableDetail();
+        const prev = tableFindLastFocus;
+        tableFindLastFocus = null;
+        if (prev && prev !== document.body && prev !== dom.tableFindInput &&
+            document.contains(prev) && typeof prev.focus === 'function') {
+            prev.focus();
+        }
+    }
+
+    function updateTableFindQuery() {
+        tableFindQuery = TableFind.normalizeQuery(dom.tableFindInput.value);
+        tableFindRowIndex = 0;
+        if (findTableByKey(selectedTableKey)) {
+            renderTableDetail();
+        } else {
+            refreshTableFindUi(0);
+        }
+    }
+
+    function navigateTableFind(delta) {
+        if (!tableFindQuery) return;
+        const rows = dom.tableDetail.querySelectorAll('tbody tr:not(.find-hidden)');
+        if (rows.length === 0) return;
+        tableFindRowIndex = (tableFindRowIndex + delta + rows.length) % rows.length;
+        rows.forEach((row, i) => row.classList.toggle('find-current', i === tableFindRowIndex));
+        refreshTableFindUi(rows.length);
+        rows[tableFindRowIndex].scrollIntoView({ block: 'nearest' });
+    }
+
+    dom.tableFindInput.addEventListener('input', () => {
+        if (!tableFindComposing) updateTableFindQuery();
+    });
+    dom.tableFindInput.addEventListener('compositionstart', () => { tableFindComposing = true; });
+    dom.tableFindInput.addEventListener('compositionend', () => {
+        tableFindComposing = false;
+        updateTableFindQuery();
+    });
+    dom.tableFindInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            e.preventDefault();
+            navigateTableFind(e.shiftKey ? -1 : 1);
+        } else if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            closeTableFind();
+        }
+    });
+    dom.tableFindPrev.addEventListener('click', () => navigateTableFind(-1));
+    dom.tableFindNext.addEventListener('click', () => navigateTableFind(1));
+    dom.tableFindClose.addEventListener('click', closeTableFind);
+    dom.btnTableFind.addEventListener('click', openTableFind);
+
+    // 全局拦截 Ctrl+F（macOS 为 Cmd+F）：选中表时接管为「当前表查找」；
+    // 未选表时给出提示，不弹出 Chromium 自带的页面查找框。
+    document.addEventListener('keydown', (e) => {
+        if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'f') {
+            e.preventDefault();
+            openTableFind();
+        }
+    }, true);
 
     // ============================================
     // Table Tree 事件委托（绑定一次；整树 innerHTML 重建后无需重绑监听）
@@ -598,7 +747,7 @@
      * 仅当查询词非空且命中时才产生 <mark>，否则返回纯转义文本。
      * 注意 escapeHtml 后长度会变，因此先按原始文本定位命中区间，再分段转义拼接。
      */
-    function highlightHtml(rawText, query) {
+    function highlightHtml(rawText, query, markClass) {
         const text = rawText == null ? '' : String(rawText);
         if (!query) return escapeHtml(text);
         const lower = text.toLowerCase();
@@ -611,7 +760,7 @@
                 break;
             }
             if (hit > i) out.push(escapeHtml(text.slice(i, hit)));
-            out.push('<mark class="search-hl">' + escapeHtml(text.slice(hit, hit + query.length)) + '</mark>');
+            out.push('<mark class="' + (markClass || 'search-hl') + '">' + escapeHtml(text.slice(hit, hit + query.length)) + '</mark>');
             i = hit + query.length;
         }
         return out.join('');
@@ -667,6 +816,8 @@
         updateFileInfoForSelection(selectedTableKey);
 
         if (!table) {
+            // 没有选中表时查找栏失去作用对象，收起并清空
+            if (tableFindOpen || tableFindQuery) resetTableFindState();
             renderEmptyDetail();
             window.PDM_PHASE && window.PDM_PHASE.leave();
             return;
@@ -674,6 +825,9 @@
 
         const columns = table.columns || [];
         dom.columnCount.textContent = `${columns.length} 列`;
+        // 表内查找激活时，字段表用查找词高亮；否则沿用顶部全局搜索词
+        const detailQuery = tableFindQuery || searchQuery;
+        const detailMarkClass = tableFindQuery ? 'table-find-hl' : 'search-hl';
 
         // 搜索命中提示条：查询词命中的是表级信息（表名/表注释）时，
         // 中间面板的列文字里不一定包含查询词，这里给出表级高亮锚点
@@ -695,6 +849,7 @@
                     <div class="empty-icon">▤</div>
                     <div class="empty-text">该表暂无列定义</div>
                 </div>`;
+            refreshTableFindUi(0);
             window.PDM_PHASE && window.PDM_PHASE.leave();
             return;
         }
@@ -713,6 +868,13 @@
             </thead>
             <tbody>`;
 
+        // 表内查找：先算出命中字段数并归一化当前行下标，再渲染
+        const matchedRowCount = tableFindQuery
+            ? columns.reduce((n, c) => n + (TableFind.columnMatches(c, tableFindQuery) ? 1 : 0), 0)
+            : columns.length;
+        if (!tableFindQuery || tableFindRowIndex >= matchedRowCount) tableFindRowIndex = 0;
+        let matchOrdinal = -1;
+
         columns.forEach((col, i) => {
             const pk = col.isPrimaryKey ? '<span class="pk-badge">PK</span>' : '';
             const fk = col.isForeignKey ? '<span class="fk-badge">FK</span>' : '';
@@ -722,27 +884,40 @@
             const defaultValue = col.defaultValue || '';
             const comment = col.comment || '';
 
-            html += `<tr>
+            let rowClass = '';
+            if (tableFindQuery) {
+                if (!TableFind.columnMatches(col, tableFindQuery)) {
+                    rowClass = ' class="find-hidden"';
+                } else {
+                    matchOrdinal++;
+                    if (matchOrdinal === tableFindRowIndex) rowClass = ' class="find-current"';
+                }
+            }
+
+            html += `<tr${rowClass}>
                 <td class="idx">${String(i + 1).padStart(2, '0')}</td>
-                <td class="col-name">${highlightHtml(col.name || '', searchQuery)}${pk}${fk}</td>
-                <td class="col-type">${escapeHtml(col.type || '')}</td>
-                <td class="col-length">${escapeHtml(String(length))}</td>
+                <td class="col-name">${highlightHtml(col.name || '', detailQuery, detailMarkClass)}${pk}${fk}</td>
+                <td class="col-type">${highlightHtml(col.type || '', detailQuery, detailMarkClass)}</td>
+                <td class="col-length">${highlightHtml(String(length), detailQuery, detailMarkClass)}</td>
                 <td class="col-null"><span class="${nullClass}">${nullText}</span></td>
-                <td class="col-default">${escapeHtml(defaultValue)}</td>
-                <td class="col-comment" title="${escapeHtml(comment)}">${highlightHtml(comment, searchQuery)}</td>
+                <td class="col-default">${highlightHtml(defaultValue, detailQuery, detailMarkClass)}</td>
+                <td class="col-comment" title="${escapeHtml(comment)}">${highlightHtml(comment, detailQuery, detailMarkClass)}</td>
             </tr>`;
         });
 
         html += '</tbody></table>';
         dom.tableDetail.innerHTML = html;
+        refreshTableFindUi(matchedRowCount);
 
         // 搜索激活时自动滚动到第一个命中处，便于一眼定位。
         // 原实现紧跟 innerHTML 赋值同步调用 scrollIntoView，会强制一次同步布局，
         // 且每次高亮刷新都无条件滚动（即使命中已在视口内），
         // CPU 采样中它是最大的 JS 热点（11.6ms）。
         // 改为：下一帧执行 + 命中已在视口内则跳过。
-        if (searchQuery) {
-            const firstHit = dom.tableDetail.querySelector('mark.search-hl');
+        if (tableFindQuery || searchQuery) {
+            const firstHit = tableFindQuery
+                ? dom.tableDetail.querySelector('tbody tr.find-current')
+                : dom.tableDetail.querySelector('mark.search-hl');
             if (firstHit) {
                 requestAnimationFrame(() => {
                     const box = dom.tableDetail.getBoundingClientRect();
@@ -754,7 +929,7 @@
         }
         window.PDM_PHASE && window.PDM_PHASE.leave();
         const dt = performance.now() - t0;
-        if (dt > 300) console.warn('[PDM] renderTableDetail 慢: ' + Math.round(dt) + 'ms, ' + columns.length + '列, q=' + searchQuery);
+        if (dt > 300) console.warn('[PDM] renderTableDetail 慢: ' + Math.round(dt) + 'ms, ' + columns.length + '列, q=' + (tableFindQuery || searchQuery));
     }
 
     // ============================================

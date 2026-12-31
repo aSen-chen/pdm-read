@@ -1,9 +1,12 @@
-const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { parsePDMWithMeta } = require('./pdm_parser');
 const { parseInWorker } = require('./pdm_pool');
 const { loadCachedTables, saveCachedTables, clearCache } = require('./pdm_cache');
+
+// 本项目 GitHub 首页：外部链接通道只允许打开这一个地址
+const PROJECT_GITHUB_URL = 'https://github.com/aSen-chen/pdm-read';
 
 let mainWindow;
 
@@ -208,6 +211,21 @@ ipcMain.handle('load-pdm-paths', async () => {
 });
 
 ipcMain.handle('clear-cache', async () => clearCache());
+
+// 在系统默认浏览器中打开项目 GitHub 首页。
+// 窗口本身禁止新窗口与外部导航，所以渲染进程必须走这里；
+// 严格白名单校验 URL，避免该通道被用来打开任意外部地址。
+ipcMain.handle('open-external', async (_event, url) => {
+    if (url !== PROJECT_GITHUB_URL) {
+        return { success: false, error: '不支持的外部链接' };
+    }
+    try {
+        await shell.openExternal(PROJECT_GITHUB_URL);
+        return { success: true };
+    } catch (err) {
+        return { success: false, error: err.message };
+    }
+});
 
 ipcMain.handle('export-data', async (_event, tables, exportPath) => {
     try {
