@@ -1,12 +1,28 @@
-const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, net } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { parsePDMWithMeta } = require('./pdm_parser');
 const { parseInWorker } = require('./pdm_pool');
 const { loadCachedTables, saveCachedTables, clearCache } = require('./pdm_cache');
+const { normalizeVersion, isNewerVersion } = require('./update_check_core');
 
-// 本项目 GitHub 首页：外部链接通道只允许打开这一个地址
+// 外部链接白名单：只允许打开本项目 GitHub 首页与 Release 页面。
+// 首页用于顶栏 GitHub 按钮；Release 页面用于「发现新版本」提示里的查看更新。
 const PROJECT_GITHUB_URL = 'https://github.com/aSen-chen/pdm-read';
+const RELEASES_LATEST_URL = PROJECT_GITHUB_URL + '/releases/latest';
+const RELEASE_TAG_URL_RE = /^https:\/\/github\.com\/aSen-chen\/pdm-read\/releases\/tag\/v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const LATEST_RELEASE_API_URL = 'https://api.github.com/repos/aSen-chen/pdm-read/releases/latest';
+const UPDATE_CHECK_TIMEOUT_MS = 8000;
+const UPDATE_CHECK_TTL_MS = 30 * 60 * 1000;
+
+function isAllowedReleaseUrl(url) {
+    return typeof url === 'string' &&
+        (url === RELEASES_LATEST_URL || RELEASE_TAG_URL_RE.test(url));
+}
+
+function isAllowedExternalUrl(url) {
+    return url === PROJECT_GITHUB_URL || isAllowedReleaseUrl(url);
+}
 
 let mainWindow;
 
@@ -212,18 +228,74 @@ ipcMain.handle('load-pdm-paths', async () => {
 
 ipcMain.handle('clear-cache', async () => clearCache());
 
-// 在系统默认浏览器中打开项目 GitHub 首页。
+// 在系统默认浏览器中打开项目 GitHub 首页或 Release 页面。
 // 窗口本身禁止新窗口与外部导航，所以渲染进程必须走这里；
 // 严格白名单校验 URL，避免该通道被用来打开任意外部地址。
 ipcMain.handle('open-external', async (_event, url) => {
-    if (url !== PROJECT_GITHUB_URL) {
+    if (!isAllowedExternalUrl(url)) {
         return { success: false, error: '不支持的外部链接' };
     }
     try {
-        await shell.openExternal(PROJECT_GITHUB_URL);
+        await shell.openExternal(url);
         return { success: true };
     } catch (err) {
         return { success: false, error: err.message };
+    }
+});
+
+// 查询 GitHub 最新 Release 并与当前版本比较。
+// 只做「提醒」：不下载、不执行任何文件；失败（离线/超时/限流）返回 ok:false，由界面静默处理。
+// 成功结果在内存中缓存 30 分钟，避免频繁请求触发 GitHub 未认证限流（60 次/小时/IP）。
+let updateCheckCache = null; // { at, payload }
+
+async function fetchLatestReleaseInfo() {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), UPDATE_CHECK_TIMEOUT_MS);
+    try {
+        const response = await net.fetch(LATEST_RELEASE_API_URL, {
+            headers: {
+                'Accept': 'application/vnd.github+json',
+                'User-Agent': 'PDM-Reader/' + app.getVersion(),
+            },
+            signal: controller.signal,
+        });
+        if (!response.ok) throw new Error('GitHub API HTTP ' + response.status);
+        const data = await response.json();
+        if (!data || typeof data.tag_name !== 'string' || !data.tag_name) {
+            throw new Error('版本信息格式异常');
+        }
+        const currentVersion = normalizeVersion(app.getVersion());
+        const latestVersion = normalizeVersion(data.tag_name);
+        const releaseUrl = isAllowedReleaseUrl(data.html_url) ? data.html_url : RELEASES_LATEST_URL;
+        return {
+            ok: true,
+            currentVersion,
+            latestVersion,
+            hasUpdate: isNewerVersion(latestVersion, currentVersion),
+            releaseUrl,
+            releaseName: typeof data.name === 'string' && data.name ? data.name : data.tag_name,
+            publishedAt: typeof data.published_at === 'string' ? data.published_at : '',
+            notes: typeof data.body === 'string' ? data.body.slice(0, 4000) : '',
+        };
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+ipcMain.handle('check-update', async (_event, opts) => {
+    const force = !!(opts && opts.force);
+    if (!force && updateCheckCache && Date.now() - updateCheckCache.at < UPDATE_CHECK_TTL_MS) {
+        return updateCheckCache.payload;
+    }
+    try {
+        const payload = await fetchLatestReleaseInfo();
+        updateCheckCache = { at: Date.now(), payload };
+        return payload;
+    } catch (err) {
+        const error = err && err.name === 'AbortError'
+            ? '检查更新超时'
+            : ((err && err.message) || '检查更新失败');
+        return { ok: false, error };
     }
 });
 

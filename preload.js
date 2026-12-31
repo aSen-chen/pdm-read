@@ -26,6 +26,9 @@ contextBridge.exposeInMainWorld('pdmAPI', {
 
     clearCache: () => ipcRenderer.invoke('clear-cache'),
 
-    // 仅用于打开本项目 GitHub 首页（主进程侧有 URL 白名单）
+    // 仅用于打开本项目 GitHub 首页或 Release 页面（主进程侧有 URL 白名单）
     openExternal: (url) => ipcRenderer.invoke('open-external', url),
+
+    // 查询 GitHub 最新 Release 并与当前版本比较（主进程侧完成网络请求与版本比较）
+    checkUpdate: (opts) => ipcRenderer.invoke('check-update', opts),
 });

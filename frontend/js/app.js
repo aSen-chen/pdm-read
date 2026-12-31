@@ -29,6 +29,10 @@
         tableFindPrev: document.getElementById('tableFindPrev'),
         tableFindNext: document.getElementById('tableFindNext'),
         tableFindClose: document.getElementById('tableFindClose'),
+        updateBanner: document.getElementById('updateBanner'),
+        updateBannerText: document.getElementById('updateBannerText'),
+        updateBannerView: document.getElementById('updateBannerView'),
+        updateBannerClose: document.getElementById('updateBannerClose'),
         fileInfo: document.getElementById('fileInfo'),
         tableTree: document.getElementById('tableTree'),
         tableCount: document.getElementById('tableCount'),
@@ -217,6 +221,59 @@
             }
         } catch (err) {
             showNotification('无法打开 GitHub：' + ((err && err.message) || '未知错误'));
+        }
+    });
+
+    // ============================================
+    // 新版本提醒（仅提示，不自动下载安装）
+    // 启动后异步查询 GitHub 最新 Release；有新版时显示顶部提示条。
+    // 「查看更新」打开 Release 页面，与顶栏 GitHub 按钮的仓库首页是两个不同链接。
+    // ============================================
+
+    const UPDATE_DISMISS_KEY = 'pdm-reader-dismissed-update';
+    let pendingUpdateVersion = '';
+    let pendingReleaseUrl = '';
+
+    function showUpdateBanner(info) {
+        if (!info || !info.hasUpdate || !info.latestVersion) return;
+        // 同一版本只提示一次：用户点 × 忽略后，下次启动不再打扰；有新版本时再提示
+        try {
+            if (localStorage.getItem(UPDATE_DISMISS_KEY) === info.latestVersion) return;
+        } catch (_e) { /* localStorage 不可用时照常提示 */ }
+        pendingUpdateVersion = info.latestVersion;
+        pendingReleaseUrl = info.releaseUrl || '';
+        dom.updateBannerText.textContent = '发现新版本 v' + info.latestVersion +
+            '（当前 v' + (info.currentVersion || '') + '）';
+        dom.updateBanner.hidden = false;
+    }
+
+    async function checkForUpdates() {
+        if (!window.pdmAPI || !window.pdmAPI.checkUpdate) return;
+        try {
+            const info = await window.pdmAPI.checkUpdate();
+            if (info && info.ok) showUpdateBanner(info);
+            // 检查失败（离线/超时/限流）静默处理，不打扰正常使用
+        } catch (_err) { /* 静默 */ }
+    }
+
+    dom.updateBannerView.addEventListener('click', async () => {
+        if (!pendingReleaseUrl || !window.pdmAPI || !window.pdmAPI.openExternal) return;
+        try {
+            const result = await window.pdmAPI.openExternal(pendingReleaseUrl);
+            if (!result || !result.success) {
+                showNotification('无法打开 Release 页面：' + ((result && result.error) || '未知错误'));
+            }
+        } catch (err) {
+            showNotification('无法打开 Release 页面：' + ((err && err.message) || '未知错误'));
+        }
+    });
+
+    dom.updateBannerClose.addEventListener('click', () => {
+        dom.updateBanner.hidden = true;
+        if (pendingUpdateVersion) {
+            try {
+                localStorage.setItem(UPDATE_DISMISS_KEY, pendingUpdateVersion);
+            } catch (_e) { /* 忽略持久化失败 */ }
         }
     });
 
@@ -1271,4 +1328,7 @@
     // Auto-restore previous session
     // 延后到首轮绘制之后启动，避免恢复解析阻塞窗口首帧（白屏时间）
     setTimeout(() => { loadSavedPaths(); }, 0);
+
+    // 新版本检查：首屏渲染后异步进行，失败静默；不阻塞启动
+    setTimeout(() => { checkForUpdates(); }, 1500);
 })();

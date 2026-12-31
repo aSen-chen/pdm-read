@@ -85,6 +85,18 @@
             </div>
         </header>
 
+        <!-- 新版本提醒（启动后异步检查 GitHub Release，仅提示，不自动下载） -->
+        <div class="update-banner" id="updateBanner" hidden>
+            <svg class="update-banner-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <circle cx="12" cy="12" r="10"/>
+                <path d="M12 16V8"/>
+                <polyline points="8 12 12 8 16 12"/>
+            </svg>
+            <span class="update-banner-text" id="updateBannerText"></span>
+            <button class="update-banner-view" id="updateBannerView">查看更新</button>
+            <button class="update-banner-close" id="updateBannerClose" title="忽略此版本" aria-label="忽略此版本">×</button>
+        </div>
+
         <!-- Main Content -->
         <main class="main">
             <!-- Left Sidebar: Table Tree -->
@@ -163,7 +175,7 @@
                 <span class="status-item" id="statusKeys">键: 0</span>
             </div>
             <div class="status-right">
-                <span class="status-item">PDM Reader v1.4.0</span>
+                <span class="status-item">PDM Reader v1.5.0</span>
             </div>
         </footer>
     </div>

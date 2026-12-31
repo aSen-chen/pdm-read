@@ -31,6 +31,7 @@
 - **全局搜索** —— 在表名、字段名、注释间快速过滤
 - **表内查找（Ctrl+F）** —— 选中表后按 `Ctrl+F`（或点表头「查找字段」），在当前表的字段名、代码、类型、长度、精度、默认值、注释及 PK/FK 标记中查找；不命中的字段行自动隐藏，命中处高亮，`Enter` / `Shift+Enter` 在命中字段间循环跳转，`Esc` 关闭并恢复全部字段
 - **GitHub 链接** —— 顶栏的 GitHub 按钮在系统默认浏览器中打开本项目首页，方便查看源码与点 Star
+- **更新提醒** —— 启动后异步检查 GitHub 最新 Release，有新版本时在顶部显示提示条；点「查看更新」在系统浏览器打开 Release 页面。仅提醒，不自动下载安装；同一版本忽略后不再提示
 - **导出 JSON** —— 把解析结果导出为结构化 JSON，便于二次处理
 - **会话恢复** —— 自动记住上次打开的文件路径，下次启动自动重新解析
 - **深色/浅色主题** —— 通过 `<html data-theme>` 切换，偏好持久化到 `localStorage`
@@ -44,6 +45,15 @@
 | `Enter` / `Shift+Enter` | 跳转到下一个 / 上一个命中字段（循环） |
 | `Esc` | 关闭表内查找栏，恢复显示全部字段 |
 | 顶部搜索框 `Enter` | 执行全局搜索（按表名、字段名、注释过滤左侧表树） |
+
+## 更新提醒
+
+应用启动约 1.5 秒后异步请求 GitHub 最新 Release（`releases/latest`），按语义化版本与当前版本比较：
+
+- **查看更新**：在系统默认浏览器中打开该 Release 页面；顶栏的 GitHub 按钮仍然打开仓库首页，两者是不同链接
+- **忽略（×）**：记住被忽略的版本，同一版本不再提示；出现更新的版本时会重新提示
+- **仅提醒**：不会自动下载或执行安装包；离线、超时或 GitHub API 限流时静默跳过，不影响正常使用
+- 成功结果在主进程缓存 30 分钟，避免频繁请求触发 GitHub 未认证 API 限流（60 次/小时/IP）
 
 ## 技术栈
 
@@ -61,7 +71,7 @@
 
 - **Node.js** 18 或更高版本
 - **Windows**（打包目标为 Windows x64；开发运行在 macOS/Linux 亦可）
-- 当前版本：**1.4.0**（2026-12-31）
+- 当前版本：**1.5.0**（2026-12-31）
 
 ### 安装与运行
 
@@ -108,6 +118,7 @@ pdm-read/
 ├── pdm_cache.js             # 解析结果缓存
 ├── pdm_cache_core.js        # 缓存核心逻辑
 ├── pdm_cache_worker.js      # 缓存工作线程
+├── update_check_core.js     # 版本比较纯逻辑（更新提醒用，可在 Node 中单测）
 ├── scripts/                 # 跨平台启动、语法检查、发布校验脚本
 ├── tests/                   # node:test 回归测试（不进入安装包）
 ├── docs/
@@ -157,7 +168,8 @@ pdm-read/
 | `save-pdm-paths` | 渲染 → 主 | 持久化最近打开的文件路径 |
 | `load-pdm-paths` | 渲染 → 主 | 启动时恢复上次的路径列表 |
 | `clear-cache` | 渲染 → 主 | 清空解析结果缓存（调试/设置用） |
-| `open-external` | 渲染 → 主 | 在系统浏览器中打开本项目 GitHub 首页（主进程校验 URL 白名单） |
+| `open-external` | 渲染 → 主 | 在系统浏览器中打开本项目 GitHub 首页或 Release 页面（主进程校验 URL 白名单：仓库首页、`releases/latest`、本仓库的 Release tag 页面） |
+| `check-update` | 渲染 → 主 | 请求 GitHub 最新 Release 并与当前版本比较，返回 `{ ok, currentVersion, latestVersion, hasUpdate, releaseUrl, ... }` |
 
 ## 开发约定
 
@@ -167,7 +179,7 @@ pdm-read/
 - **PDM 字段查找使用候选键数组**（`NAME_KEYS`、`CODE_KEYS`、`DATATYPE_KEYS` 等），按顺序尝试以兼容不同命名空间格式。新增字段请沿用该模式，不要硬编码单一命名空间。
 - **中文界面文案是有意为之**（面向中文用户）。
 - **主题样式需同时写 `:root` 与 `[data-theme="dark"]` 两套规则**。
-- **测试与检查**：`npm test` 运行 `node:test` 回归（解析器、缓存核心、缓存 worker 状态机、表内查找纯逻辑、`open-external` 白名单、界面装配）；`npm run check` 做 JS 语法门禁。尚未配置 lint/格式化工具。
+- **测试与检查**：`npm test` 运行 `node:test` 回归（解析器、缓存核心、缓存 worker 状态机、表内查找纯逻辑、版本比较、`open-external` 白名单与 `check-update`、界面装配）；`npm run check` 做 JS 语法门禁。尚未配置 lint/格式化工具。
 - **解析结果保真**：解析器关闭了标签/属性自动类型推断，所有字段值按原始文本保留；缓存写回前会核对源文件 stat 未变化。
 
 ## 关于 PDM 解析的几个细节

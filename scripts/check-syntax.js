@@ -6,7 +6,7 @@ const path = require('path');
 
 const root = path.resolve(__dirname, '..');
 const files = [
-    'main.js', 'preload.js', 'pdm_parser.js', 'pdm_pool.js', 'pdm_worker.js',
+    'main.js', 'preload.js', 'update_check_core.js', 'pdm_parser.js', 'pdm_pool.js', 'pdm_worker.js',
     'pdm_cache.js', 'pdm_cache_core.js', 'pdm_cache_worker.js',
     'frontend/js/table-find.js', 'frontend/js/app.js',
     'scripts/run-electron.js', 'scripts/verify-release.js',
